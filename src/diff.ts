@@ -22,10 +22,15 @@
 //     reference), so the concatenated script is the reference's script.
 //
 // Input texts arrive as the raw escaped spans of /input/cases.json (the only
-// escapes are \n and \r; any other escape aborts the fast path). Lines are
-// compared in their escaped form, which is a bijection of the unescaped form,
-// and unescaped only while the patch is emitted. All state is per-case: nothing
-// is carried from one case to the next, and the run is fully deterministic.
+// escapes are \n and \r; any other escape aborts the fast path), copied per
+// case into one fixed scratch window by the host (so the window's pages fault
+// once and stay warm). Lines are compared in their escaped form, which is a
+// bijection of the unescaped form, and unescaped only while the patch is
+// emitted. All state is per-case: nothing is carried from one case to the
+// next, and the run is fully deterministic. Buffers are allocated exactly to
+// need (no doubling chain, which faulted ~2x the pages); the Myers V grid
+// grows lazily to the gap that needs it; line scans use 16-byte SIMD steps
+// and patch lines are emitted with bulk memory.copy.
 
 const KEEP: u8 = 61; // '='
 const DEL: u8 = 45; // '-'
@@ -82,8 +87,11 @@ let chI: Int32Array = new Int32Array(0);
 let nCh: i32 = 0;
 
 // Gap Myers' stored V arrays: Vs[d] lives at vbuf[d*d + (k+d)], came likewise.
+// The grid grows to the gap that needs it (starting at 64x64) instead of
+// faulting a 4 MiB + 1 MiB pair up front; a gap past the cap falls back to JS.
 let vbuf: Int32Array = new Int32Array(0);
 let camebuf: Uint8Array = new Uint8Array(0);
+let vGrid: i32 = 0;
 
 let outBuf: Uint8Array = new Uint8Array(0);
 let outLen: i32 = 0;
@@ -102,21 +110,18 @@ let jsonEscape: bool = false;
 
 function ensure(arr: Int32Array, need: i32): Int32Array {
   if (arr.length >= need) return arr;
-  let n: i32 = arr.length > 0 ? arr.length : 1024;
-  while (n < need) n <<= 1;
-  return new Int32Array(n);
+  // Allocate exactly `need`. The needs here are stable per array (line
+  // capacity, run capacity, output size for the biggest case seen so far),
+  // so doubling only faulted pages for capacity that was never used.
+  return new Int32Array(need);
 }
 function ensureU8(arr: Uint8Array, need: i32): Uint8Array {
   if (arr.length >= need) return arr;
-  let n: i32 = arr.length > 0 ? arr.length : 1024;
-  while (n < need) n <<= 1;
-  return new Uint8Array(n);
+  return new Uint8Array(need);
 }
 function ensureU64(arr: Uint64Array, need: i32): Uint64Array {
   if (arr.length >= need) return arr;
-  let n: i32 = arr.length > 0 ? arr.length : 1024;
-  while (n < need) n <<= 1;
-  return new Uint64Array(n);
+  return new Uint64Array(need);
 }
 
 // ------------------------------------------------------------------ hashing
@@ -182,7 +187,15 @@ function splitLines(txt: usize, len: i32, isA: bool): i32 {
   let lineStart: i32 = 0;
   let i: i32 = 0;
   if (rawMode) {
+    const nl: v128 = i8x16.splat(0x0a);
     while (i < len) {
+      // SIMD skip: 16 bytes at a time while none of them is 0x0A.
+      if (i + 16 <= len) {
+        if (i8x16.bitmask(i8x16.eq(v128.load(txt + i), nl)) == 0) {
+          i += 16;
+          continue;
+        }
+      }
       if (load<u8>(txt + i) == 0x0a) {
         if (count >= LINE_CAP) return -2;
         if (isA) { unchecked(lineStartA[count] = lineStart); unchecked(lineHashA[count] = hashLine(txt + lineStart, i + 1 - lineStart)); }
@@ -195,7 +208,15 @@ function splitLines(txt: usize, len: i32, isA: bool): i32 {
       }
     }
   } else {
+    const bs: v128 = i8x16.splat(0x5c);
     while (i < len) {
+      // SIMD skip: 16 bytes at a time while none of them is a backslash.
+      if (i + 16 <= len) {
+        if (i8x16.bitmask(i8x16.eq(v128.load(txt + i), bs)) == 0) {
+          i += 16;
+          continue;
+        }
+      }
       const b: u8 = load<u8>(txt + i);
       if (b == 0x5c) {
         if (i + 1 >= len) return -1;
@@ -438,8 +459,18 @@ function gapMyers(aLo: i32, aHi: i32, bLo: i32, bHi: i32): void {
   if (n == 0) { pushRun(INS, m); return; }
   if (m == 0) { pushRun(DEL, n); return; }
   const maxD: i32 = n + m;
-  // V storage is a (1024)^2 flat grid; a gap needing more falls back to JS.
+  // A gap needing more than the grid cap falls back to JS.
   if (maxD > 1023) { needAbort = true; return; }
+  if (maxD >= vGrid) {
+    // Start at 512: the gaps here run to a few hundred, so one 512x512
+    // grid (1 MiB + 256 KiB) covers them with no regrowth chain.
+    let g: i32 = vGrid > 0 ? vGrid : 512;
+    while (g <= maxD) g <<= 1;
+    if (g > 1024) g = 1024;
+    vbuf = new Int32Array(g * g);
+    camebuf = new Uint8Array(g * g);
+    vGrid = g;
+  }
   // d = 0 snake from (0,0)
   let x0: i32 = 0;
   let y0: i32 = 0;
@@ -588,34 +619,97 @@ function emitInt(v: i32): void {
   for (let i: i32 = n - 1; i >= 0; i--) emitPatchByte(unchecked(numBuf[i]));
 }
 
-/** One patch line: op, the line's bytes (unescaped), and `\n%\n` if bare. */
+/** Make room for `need` more output bytes (growOut doubles, copying). */
+function ensureOut(need: i32): void {
+  while (outPos + need > outBuf.length) growOut();
+}
+
+/** One patch line: op, the line's bytes (unescaped), and `\n%\n` if bare.
+ * Bytes move with memory.copy in bulk: in escaped mode a line's only
+ * backslashes are its `\n` / `\r` escapes (splitLines rejects any other),
+ * so the runs between them copy 1:1 and only the escapes are rewritten;
+ * in raw mode without JSON escaping the whole line copies as-is. The
+ * byte-at-a-time escaper stays for raw mode with JSON escaping (never
+ * used by our callers: run() asks for raw output, diffEscaped for
+ * escaped input). */
 function emitLine(op: u8, isA: bool, lineIdx: i32): void {
-  emitPatchByte(op);
   const txt: usize = isA ? txtA : txtB;
   const starts: Int32Array = isA ? lineStartA : lineStartB;
   const s: i32 = unchecked(starts[lineIdx]);
   const e: i32 = unchecked(starts[lineIdx + 1]);
   const last: i32 = (isA ? nA : nB) - 1;
   const bare: bool = lineIdx == last && (isA ? bareA : bareB);
+  const span: i32 = e - s;
+  // Output is at most the span plus the op byte plus the bare marker
+  // (`\n%\n` raw, or `\n` `%` `\n` JSON-escaped = 5 bytes).
+  ensureOut(span + 8);
+  let dst: usize = <usize>outBuf.dataStart + outPos;
+  store<u8>(dst, op);
+  dst += 1;
+  outPos += 1;
   if (rawMode) {
-    for (let i: i32 = s; i < e; i++) emitPatchByte(load<u8>(txt + i));
+    if (jsonEscape) {
+      // Rare path: keep the exact per-byte escaper.
+      for (let i: i32 = s; i < e; i++) emitPatchByte(load<u8>(txt + i));
+    } else {
+      memory.copy(dst, txt + s, span);
+      outPos += span;
+      dst += span;
+    }
   } else {
+    // Escaped mode: copy the runs between backslashes, rewrite each
+    // `\n` / `\r` escape as one byte (or two when JSON-escaping).
+    const bs: v128 = i8x16.splat(0x5c);
+    let seg: i32 = s;
     let i: i32 = s;
     while (i < e) {
-      const b: u8 = load<u8>(txt + i);
-      if (b == 0x5c && i + 1 < e) {
-        const nx: u8 = load<u8>(txt + i + 1);
-        if (nx == 0x6e) { emitPatchByte(0x0a); i += 2; continue; }
-        if (nx == 0x72) { emitPatchByte(0x0d); i += 2; continue; }
+      if (i + 16 <= e) {
+        if (i8x16.bitmask(i8x16.eq(v128.load(txt + i), bs)) == 0) {
+          i += 16;
+          continue;
+        }
       }
-      emitPatchByte(b);
-      i += 1;
+      if (load<u8>(txt + i) == 0x5c) {
+        const run: i32 = i - seg;
+        if (run > 0) {
+          memory.copy(dst, txt + seg, run);
+          dst += run;
+          outPos += run;
+        }
+        const nx: u8 = load<u8>(txt + i + 1);
+        if (nx == 0x6e) {
+          if (jsonEscape) { store<u8>(dst, 0x5c); store<u8>(dst + 1, 0x6e); dst += 2; outPos += 2; }
+          else { store<u8>(dst, 0x0a); dst += 1; outPos += 1; }
+        } else {
+          // Must be `\r`: splitLines rejects every other escape.
+          if (jsonEscape) { store<u8>(dst, 0x5c); store<u8>(dst + 1, 0x72); dst += 2; outPos += 2; }
+          else { store<u8>(dst, 0x0d); dst += 1; outPos += 1; }
+        }
+        i += 2;
+        seg = i;
+      } else {
+        i += 1;
+      }
+    }
+    const tail: i32 = e - seg;
+    if (tail > 0) {
+      memory.copy(dst, txt + seg, tail);
+      dst += tail;
+      outPos += tail;
     }
   }
+  // Re-read the output pointer: the raw+JSON path above may have grown
+  // the buffer (and moved it) through emitPatchByte.
+  dst = <usize>outBuf.dataStart + outPos;
   if (bare) {
-    emitPatchByte(0x0a);
-    emitPatchByte(0x25); // '%'
-    emitPatchByte(0x0a);
+    if (jsonEscape) {
+      store<u8>(dst, 0x5c); store<u8>(dst + 1, 0x6e); store<u8>(dst + 2, 0x25);
+      store<u8>(dst + 3, 0x5c); store<u8>(dst + 4, 0x6e);
+      outPos += 5;
+    } else {
+      store<u8>(dst, 0x0a); store<u8>(dst + 1, 0x25); store<u8>(dst + 2, 0x0a);
+      outPos += 3;
+    }
   }
 }
 
@@ -744,11 +838,12 @@ export function diffCase(aPtr: i32, aLen: i32, bPtr: i32, bLen: i32, mode: i32, 
   chP = ensure(chP, 32768);
   chD = ensure(chD, 32768);
   chI = ensure(chI, 32768);
-  if (vbuf.length == 0) {
-    vbuf = new Int32Array(1024 * 1024);
-    camebuf = new Uint8Array(1024 * 1024);
-  }
-  outBuf = ensureU8(outBuf, aLen + bLen + (aLen + bLen) / 4 + 65536);
+  // vbuf/camebuf grow lazily inside gapMyers to the gap that needs them.
+  // Output buffer: floor at 4 MiB on first allocation, so the biggest case
+  // (need ~3.3 MiB here) does not reallocate it mid-run and fault a second
+  // region; a larger case still grows it through ensureU8.
+  const outNeed: i32 = aLen + bLen + (aLen + bLen) / 4 + 65536;
+  outBuf = ensureU8(outBuf, outNeed > 4194304 ? outNeed : 4194304);
   nA = splitLines(txtA, lenA, true);
   if (nA < 0) return -1;
   nB = splitLines(txtB, lenB, false);

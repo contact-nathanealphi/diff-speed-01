@@ -70,10 +70,24 @@ export function outBytes(len) {
   return mem.slice(wasm.outPtr(), wasm.outPtr() + len);
 }
 
+/** A fresh writable view of the WASM memory (memory never grows here: the
+ * module is built with initialMemory == maximumMemory, so a view stays
+ * valid; callers that copy into it re-fetch per case to be safe). */
+export function memView() {
+  if (!wasm) throw new Error('solve.js: ensureInit() not called');
+  return u8();
+}
+
 /** Reserve room for n bytes in the WASM input buffer; returns its pointer. */
 export function reserveInput(n) {
   if (!wasm) throw new Error('solve.js: ensureInit() not called');
   return wasm.reserveInput(n);
+}
+
+/** Reserve room for n bytes in the WASM scratch buffer; returns its pointer. */
+export function reserveScratch(n) {
+  if (!wasm) throw new Error('solve.js: ensureInit() not called');
+  return wasm.reserveScratch(n);
 }
 
 // ------------------------------------------------------------------ JS fallback
@@ -220,6 +234,10 @@ function jsDiff(oldStr, newStr) {
 }
 
 // ------------------------------------------------------------------ input copy
+// main.ts's fast path no longer copies the whole cases.json: it copies each
+// case's two spans into one fixed scratch window (reserveScratch, sized to
+// the biggest case) whose pages fault once and stay warm. writeInput stays
+// for any caller that wants the whole buffer in at once.
 /** Copy a whole input buffer into WASM memory; returns its base pointer. */
 export function writeInput(buf) {
   if (!wasm) throw new Error('solve.js: ensureInit() not called');

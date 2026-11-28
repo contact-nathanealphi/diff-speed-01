@@ -7,8 +7,8 @@
 //
 // Speed path: cases.json is read as one buffer. Each case's old/new spans
 // are found with Buffer.indexOf (a raw `"` never occurs inside a JSON
-// string's contents, so the markers are unambiguous), copied once into the
-// WASM core's memory, and answered there with the patch already
+// string's contents, so the markers are unambiguous), copied per case into
+// one fixed WASM scratch window, and answered there with the patch already
 // JSON-escaped, so answers.json is assembled by concatenation — no
 // JSON.parse of the 4 MB file and no per-case string round-trip. Any
 // surprise in the layout, or any case the core declines, falls back to
@@ -23,13 +23,14 @@ import { setFlagsFromString } from 'node:v8';
 // an entry may tune V8's flags too).
 setFlagsFromString('--no-incremental-marking');
 
-const { run, diffEscaped, outBytes, writeInput, ensureInit } = (await import(
+const { run, diffEscaped, outBytes, reserveScratch, memView, ensureInit } = (await import(
   new URL('./solve.js', import.meta.url).href
 )) as {
   run: (input: unknown) => string;
   diffEscaped: (aPtr: number, aLen: number, bPtr: number, bLen: number) => number;
   outBytes: (len: number) => Uint8Array;
-  writeInput: (buf: Buffer) => number;
+  reserveScratch: (n: number) => number;
+  memView: () => Uint8Array;
   ensureInit: () => Promise<unknown>;
 };
 
@@ -95,9 +96,16 @@ function assemble(escaped: Buffer[]): Buffer {
 let wrote = false;
 const spans = findSpans(casesBuf);
 if (spans !== null && spans.length > 0) {
-  // Copy the whole file into WASM memory once; the spans point into it.
-  const base = writeInput(casesBuf);
-  wrote = tryFastPath(spans, base);
+  // Sliding window: one scratch region sized to the biggest case's two
+  // spans; each case's spans are copied into it (its pages fault once and
+  // stay warm) instead of copying the whole 8.5 MB file into WASM memory.
+  let winSize = 0;
+  for (const s of spans) {
+    const need = (s.oldEnd - s.oldStart) + (s.newEnd - s.newStart);
+    if (need > winSize) winSize = need;
+  }
+  const win = reserveScratch(winSize);
+  wrote = tryFastPath(spans, win);
 }
 
 if (!wrote) {
@@ -109,14 +117,18 @@ if (!wrote) {
   writeFileSync(join(OUTPUT_DIR, 'answers.json'), JSON.stringify(answers));
 }
 
-/** Fast path: answer every case from its spans; false if any case declines. */
-function tryFastPath(spans: Span[], base: number): boolean {
+/** Fast path: answer every case from its spans, copied per case into the
+ * scratch window (whose pages fault once, on the first case, and stay warm);
+ * false if any case declines. */
+function tryFastPath(spans: Span[], win: number): boolean {
   const escaped: Buffer[] = [];
   for (const s of spans) {
-    const len = diffEscaped(
-      base + s.oldStart, s.oldEnd - s.oldStart,
-      base + s.newStart, s.newEnd - s.newStart,
-    );
+    const oldLen = s.oldEnd - s.oldStart;
+    const newLen = s.newEnd - s.newStart;
+    const mem = memView();
+    mem.set(casesBuf.subarray(s.oldStart, s.oldEnd), win);
+    mem.set(casesBuf.subarray(s.newStart, s.newEnd), win + oldLen);
+    const len = diffEscaped(win, oldLen, win + oldLen, newLen);
     if (len < 0) return false;
     escaped.push(Buffer.from(outBytes(len)));
   }
